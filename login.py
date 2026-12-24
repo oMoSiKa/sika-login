@@ -1,114 +1,204 @@
-# 导入系统相关模块，用于获取命令行参数
+# 导入系统相关模块，用于环境变量/命令行参数/退出码
+import io
+import os
 import sys
-# 导入时间模块，用于程序等待/延迟
-from time import sleep
+import time
 
+# 导入图像库，用于判断截屏是不是全黑（WebGL 没渲染出来）
+from PIL import Image
 # 导入Selenium浏览器自动化核心库
 from selenium import webdriver
 # 导入鼠标操作模块（移动、点击、输入等）
 from selenium.webdriver import ActionChains
-# 导入元素定位方式（通过标签、ID、类名等定位）
+# 导入元素定位方式（通过标签等定位）
 from selenium.webdriver.common.by import By
 # 导入显式等待工具，等待页面元素加载
 from selenium.webdriver.support.ui import WebDriverWait
-# 导入等待条件（判断元素是否存在、是否可点击等）
+# 导入等待条件
 from selenium.webdriver.support import expected_conditions as EC
 
-# 计算要登录的账号数量：命令行参数总个数 ÷ 2（前半是邮箱，后半是密码）
-acccounts = int(len(sys.argv[1:])/2)
-# 打印配置的账号总数
-print(f'Config {acccounts} accounts')
+# 登录界面是 Unity WebGL 渲染在 canvas 里的，DOM 中没有输入框，只能按坐标点击。
+# 以下坐标是控件中心点相对 canvas 的比例（按当前 4.0.52 版登录界面实测）。
+# 用比例而不是固定像素，窗口尺寸变化时也能点中。
+EMAIL_POINT = (0.743, 0.287)
+PASSWD_POINT = (0.743, 0.397)
+LOGIN_POINT = (0.744, 0.590)
 
-# 循环遍历每一个账号，依次登录
-for i in range(acccounts):
-    # 获取当前循环账号的邮箱：从参数第1位开始取，依次取邮箱
-    email = sys.argv[1+i]
-    # 获取当前循环账号的密码：从参数 1+账号数 位置开始取密码
-    passwd = sys.argv[1+i+acccounts]
-    # 打印分割线
-    print('----------------------------')
 
-    # ====================== 1. 启动浏览器并配置参数 ======================
+def env_seconds(name, default):
+    """允许用环境变量覆盖等待时间（本地调试用），未设置时用默认值。"""
+    return int(os.environ.get(name, default))
+
+
+CANVAS_TIMEOUT = 60          # 等待 canvas 元素出现
+RENDER_TIMEOUT = 180         # 等待 WebGL 画面真正渲染出来
+LOGIN_SCREEN_SETTLE = env_seconds("LOGIN_SCREEN_SETTLE", 75)  # 画面出现后继续等游戏加载到登录界面
+AFTER_LOGIN_WAIT = env_seconds("AFTER_LOGIN_WAIT", 120)       # 点击登录后等待进入游戏
+
+
+def load_accounts():
+    """读取账号配置。
+
+    优先用环境变量 EMAIL / PASSWD（workflow 里通过 env 传入，密码里的特殊字符不会被
+    shell 解释）；未设置时兼容命令行参数：python login.py email1 email2 passwd1 passwd2。
+    多个账号用空格分隔，顺序一一对应：前半是邮箱，后半是密码。
+    """
+    if "EMAIL" in os.environ or "PASSWD" in os.environ:
+        emails = os.environ.get("EMAIL", "").split()
+        passwds = os.environ.get("PASSWD", "").split()
+    else:
+        args = sys.argv[1:]
+        half = len(args) // 2
+        emails, passwds = args[:half], args[half:]
+
+    if len(emails) != len(passwds):
+        raise SystemExit(
+            f"账号配置有误：{len(emails)} 个邮箱对应 {len(passwds)} 个密码，数量必须一致"
+        )
+    if not emails:
+        raise SystemExit("未读取到账号，请检查仓库 Secrets 里的 EMAIL / PASSWD 是否已配置")
+    return list(zip(emails, passwds))
+
+
+def screenshot_stats(driver, path=None):
+    """截屏并统计亮度。返回 (是否黑屏, 非黑像素占比)。"""
+    png = driver.get_screenshot_as_png()
+    if path:
+        with open(path, "wb") as f:
+            f.write(png)
+    img = Image.open(io.BytesIO(png)).convert("L")
+    hist = img.histogram()
+    total = sum(hist)
+    bright = sum(hist[20:])  # 亮度 >= 20 的像素数
+    ratio = bright / total if total else 0.0
+    return ratio < 0.01, ratio
+
+
+def wait_for_rendered(driver, index, timeout=RENDER_TIMEOUT):
+    """等待 WebGL 画面真正渲染出来。
+
+    Actions 的 runner 没有 GPU，新版 Chrome 必须加 --enable-unsafe-swiftshader 才会用
+    SwiftShader 做软件渲染。否则 canvas 一直是黑的，后面所有点击都落空，脚本却仍然
+    “成功”退出。这里轮询截屏，一直黑屏就直接报错，避免假成功。
+    """
+    deadline = time.time() + timeout
+    last_ratio = 0.0
+    while time.time() < deadline:
+        blank, last_ratio = screenshot_stats(driver)
+        if not blank:
+            return last_ratio
+        time.sleep(5)
+    driver.save_screenshot(f"error_canvas_{index}.png")
+    raise RuntimeError(
+        f"游戏画面在 {timeout}s 内一直是黑屏（非黑像素占比 {last_ratio:.2%}），WebGL 没有渲染出来"
+    )
+
+
+def click_canvas_at(driver, screen, point):
+    """按比例点击 canvas 上的位置。
+
+    move_to_element_with_offset 的偏移相对元素中心点，所以用 (比例-0.5)*尺寸 换算。
+    """
+    width = screen.size["width"]
+    height = screen.size["height"]
+    dx = int(round((point[0] - 0.5) * width))
+    dy = int(round((point[1] - 0.5) * height))
+    ActionChains(driver).move_to_element_with_offset(screen, dx, dy).click().perform()
+
+
+def build_options():
     # 创建Chrome浏览器配置对象
     options = webdriver.ChromeOptions()
     # 启用无头模式（后台运行，不显示浏览器窗口）
     options.add_argument("--headless=new")
-    # 隐藏浏览器的自动化控制特征，避免被网站检测
+    # 隐藏浏览器的自动化控制特征
     options.add_argument("--disable-blink-features=AutomationControlled")
     # 关闭沙盒模式（Linux/服务器环境必需）
     options.add_argument("--no-sandbox")
     # 关闭共享内存使用，避免浏览器崩溃
     options.add_argument("--disable-dev-shm-usage")
-    # 设置浏览器窗口大小（固定分辨率，保证点击坐标准确）
+    # 固定窗口大小，保证 canvas 比例稳定
     options.add_argument("--window-size=1280,800")
+    # 无 GPU 的 Linux runner 必须显式允许 SwiftShader 软件渲染，否则 WebGL 画面全黑
+    options.add_argument("--enable-unsafe-swiftshader")
+    options.add_argument("--use-gl=angle")
+    options.add_argument("--use-angle=swiftshader")
+    options.add_argument("--ignore-gpu-blocklist")
     # 关闭浏览器的“自动化控制”提示条
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     # 禁用自动化扩展程序
-    options.add_experimental_option('useAutomationExtension', False)
+    options.add_experimental_option("useAutomationExtension", False)
+    return options
 
+
+def login_account(index, email, passwd):
     # 启动Chrome浏览器，应用上面的配置
-    driver = webdriver.Chrome(options=options)
-    # 打开雀魂游戏官网
-    driver.get("https://game.maj-soul.net/1/")
-    # 打印当前账号加载提示
-    print(f'Account {i+1} loading game...')
-
-    # ====================== 等待游戏页面加载完成 ======================
+    driver = webdriver.Chrome(options=build_options())
     try:
+        # 打开雀魂游戏官网
+        driver.get("https://game.maj-soul.net/1/")
+        print(f"Account {index} loading game...")
+
         # 最多等待60秒，直到页面中的canvas元素（游戏画布）加载出来
-        screen = WebDriverWait(driver, 60).until(
-            EC.presence_of_element_located((By.TAG_NAME, "canvas"))
-        )
-    # 如果超时没加载出来，就关闭浏览器并抛出异常
-    except:
+        try:
+            screen = WebDriverWait(driver, CANVAS_TIMEOUT).until(
+                EC.presence_of_element_located((By.TAG_NAME, "canvas"))
+            )
+        except Exception:
+            driver.save_screenshot(f"error_canvas_{index}.png")
+            raise
+
+        # 等 WebGL 画面真正渲染出来（防止一黑到底却继续往下点）
+        wait_for_rendered(driver, index)
+        # 继续等游戏资源、登录弹窗完整渲染
+        time.sleep(LOGIN_SCREEN_SETTLE)
+
+        # ====================== 2. 输入邮箱 ======================
+        click_canvas_at(driver, screen, EMAIL_POINT)
+        time.sleep(2)
+        ActionChains(driver).send_keys(email).perform()
+        time.sleep(2)
+
+        # ====================== 3. 输入密码 ======================
+        click_canvas_at(driver, screen, PASSWD_POINT)
+        time.sleep(2)
+        ActionChains(driver).send_keys(passwd).perform()
+        time.sleep(2)
+
+        # ====================== 4. 点击登录按钮 ======================
+        click_canvas_at(driver, screen, LOGIN_POINT)
+        print(f"Account {index} entering game...")
+        time.sleep(AFTER_LOGIN_WAIT)
+
+        blank, ratio = screenshot_stats(driver, f"login_success_{index}.png")
+        if blank:
+            raise RuntimeError(
+                f"点击登录后画面仍是黑屏（非黑像素占比 {ratio:.2%}）"
+            )
+        print(f"Account {index} login completed")
+    finally:
+        # 关闭当前浏览器，继续循环下一个账号
         driver.quit()
-        raise
 
-    # 等待60秒，游戏资源、登录弹窗完整渲染
-    sleep(60)
 
-    # ====================== 2. 输入邮箱 ======================
-    # 鼠标移动到游戏画布的指定坐标，点击激活输入框
-    ActionChains(driver)\
-        .move_to_element_with_offset(screen, 350, -135)\
-        .click()\
-        .perform()
-    # 等待2秒，确保输入框已激活
-    sleep(2)
-    # 输入当前账号的邮箱地址
-    ActionChains(driver)\
-        .send_keys(email)\
-        .perform()
-    # 等待2秒，输入完成
-    sleep(2)
+def main():
+    # 计算要登录的账号数量并打印
+    accounts = load_accounts()
+    print(f"Config {len(accounts)} accounts")
 
-    # ====================== 3. 输入密码 ======================
-    # 鼠标移动到密码框坐标，点击激活
-    ActionChains(driver)\
-        .move_to_element_with_offset(screen, 350, -50)\
-        .click()\
-        .perform()
-    # 等待2秒
-    sleep(2)
-    # 输入当前账号的密码
-    ActionChains(driver)\
-        .send_keys(passwd)\
-        .perform()
-    # 等待2秒
-    sleep(2)
+    failures = []
+    # 循环遍历每一个账号，依次登录；单个账号失败不影响后面的账号
+    for index, (email, passwd) in enumerate(accounts, start=1):
+        print("----------------------------")
+        try:
+            login_account(index, email, passwd)
+        except Exception as exc:
+            failures.append(index)
+            print(f"Account {index} FAILED: {exc}")
 
-    # ====================== 4. 点击登录按钮 ======================
-    # 鼠标移动到登录按钮坐标，点击登录
-    ActionChains(driver)\
-        .move_to_element_with_offset(screen, 350, 60)\
-        .click()\
-        .perform()
-    # 打印登录提示
-    print(f'Account {i+1} entering game...')
-    # 【修改处：登录进主界面等待由20s改为120s，加长加载等待】
-    sleep(120)
-    # 打印当前账号登录完成
-    print(f'Account {i+1} login completed')
+    if failures:
+        raise SystemExit(f"以下账号登录失败: {failures}")
 
-    # 关闭当前浏览器，继续循环下一个账号
-    driver.quit()
+
+if __name__ == "__main__":
+    main()
